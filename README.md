@@ -93,8 +93,8 @@ example, in a lazy.nvim spec:
 2. Finds `rex` and your Neovim, starts Rex if it is not running, and waits up to
    5 seconds for its server.
 3. With **Open In** set to Quick Terminal (the default):
-   1. activates Rex, and reads which session and tab the Quick Terminal shows
-      from Rex's preferences. (The panel always shows its remembered tab, so
+   1. reads which session and tab the Quick Terminal shows from Rex's
+      preferences. (The panel always shows its remembered tab, so
       the note has to go into that one.) If that fails, it uses the session
       labelled `quick-terminal`;
    2. opens the note as a pane in that tab and zooms it to fill the panel:
@@ -108,8 +108,10 @@ example, in a lazy.nvim spec:
       zoom key) toggles it, and quitting Neovim closes it and restores your
       layout;
    3. shows the Quick Terminal with `client.quick_terminal.toggle`, Rex's only
-      Quick Terminal action. With Rex active, the toggle hides a panel that
-      already has focus, so if the first toggle hides it, the extension
+      Quick Terminal action. The panel drops down over whatever app you are
+      in and takes keyboard focus without activating Rex, so your app stays
+      put and Rex's main window is never raised. The toggle hides a panel
+      that already has focus, so if the first toggle hides it, the extension
       toggles again and the panel comes back with the note focused.
 4. With **Open In** set to Session, it creates the **Rex Session** session the
    first time (`rex new`), opens the note in a new tab there (`rex run`),
@@ -142,8 +144,6 @@ example, in a lazy.nvim spec:
 
 - `-n` means no swap file, so a note already open elsewhere in Neovim will not
   warn you. Close the other copy first.
-- Activating Rex brings its main window forward behind the Quick Terminal. The
-  main window keeps the session it was on.
 - This extension changes no `.md` file associations and needs no Obsidian or
   Neovim plugins.
 - Rex is closed source; review its telemetry settings before editing sensitive

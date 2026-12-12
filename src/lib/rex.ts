@@ -17,7 +17,6 @@ const QUICK_TERMINAL_LABEL = "quick-terminal";
 
 const SERVER_WAIT_MS = 5000;
 const SERVER_POLL_MS = 200;
-const ACTIVATE_WAIT_MS = 300;
 // How long a toggle may take to hide the Quick Terminal before we treat it
 // as having stayed up.
 const HIDE_WAIT_MS = 500;
@@ -345,11 +344,15 @@ async function isQuickTerminalVisible(
 }
 
 /**
- * Bring the Quick Terminal up with keyboard focus. Rex's only Quick Terminal
- * action is a toggle, and it is focus-aware: with Rex active it hides a
- * focused panel and otherwise shows and focuses it. Rex is already active,
- * but the panel may or may not have focus, so toggle once, and if that hid
- * the panel, toggle again to bring it back focused.
+ * Bring the Quick Terminal up with keyboard focus, over whatever app is in
+ * front. The panel takes keyboard focus without activating Rex, so the app
+ * you were in stays where it is and Rex's main window is never raised. (Do
+ * not activate Rex here: that raises the main window and hides the panel.)
+ *
+ * Rex's only Quick Terminal action is a toggle, which hides the panel when
+ * it already has focus and otherwise shows and focuses it. Launching from
+ * Raycast takes focus away from the panel, so one toggle normally shows it;
+ * if it hid the panel instead, toggle again to bring it back focused.
  */
 async function showQuickTerminal(ctx: Context, client: string): Promise<void> {
   const toggle = () => appAction(ctx, client, "client.quick_terminal.toggle");
@@ -374,14 +377,9 @@ async function showQuickTerminal(ctx: Context, client: string): Promise<void> {
  *
  * then show the panel. The zoomed pane fills the panel, but it is an ordinary
  * pane: moving focus to another pane unzooms it, and quitting Neovim closes
- * it and restores the layout. The main window keeps its session.
+ * it and restores the layout. Rex's main window is left alone.
  */
 async function openInQuickTerminal(ctx: Context): Promise<void> {
-  // The toggle only gives the panel keyboard focus while Rex is the active
-  // app, so activate Rex before anything else.
-  await activateRex(ctx.env);
-  await sleep(ACTIVATE_WAIT_MS);
-
   const target = await readQuickTerminalTarget(ctx.env);
   const session = target.sessionId ?? QUICK_TERMINAL_LABEL;
   const split = (window?: string) =>
