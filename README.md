@@ -1,25 +1,27 @@
 # Vault Quick
 
 Search a folder of Markdown notes (an Obsidian vault, or any folder) from
-Raycast, read the note in the detail pane, and edit it in a floating Neovim pane
-in Rex. No Obsidian window, no local HTTP server, nothing leaves the machine.
+Raycast, read the note in the detail pane, and edit it in Neovim in Rex's Quick
+Terminal. No Obsidian window, no local HTTP server, nothing leaves the machine.
 
 ```
 Raycast: Search Notes              Rex                          Neovim
 List isShowingDetail   ──Enter──▶  Quick Terminal panel     ──▶  your own config, QUICK_NOTE=1
-reads .md from disk                assets/quick-edit.lua
+reads .md from disk                rex split + rex zoom
 ```
 
 The pane runs your normal Neovim config, so your colorscheme, keymaps, and
 markdown plugins all apply. `QUICK_NOTE=1` is set in the pane so a config can
 tell it is a throwaway prose window rather than a coding session.
 
-Everything ships in this extension. There is no separate script to install.
+Everything ships in this extension, and there is nothing else to install. It
+drives Rex only through its documented CLI (`rex split`, `rex zoom`, `rex run`,
+`rex new`) and one app action, so there are no scripts to keep in sync.
 
 | Piece | Where |
 | --- | --- |
-| Raycast command and Rex launcher | `src/` |
-| Rex Lua script (run with `rex do`) | `assets/quick-edit.lua` |
+| Raycast command | `src/search-notes.tsx` |
+| Rex launcher | `src/lib/rex.ts` |
 | Optional Neovim tweaks | `examples/nvim/quick-note.lua` |
 
 ## Requirements
@@ -53,16 +55,18 @@ Raycast handle.
 | --- | --- | --- |
 | Vault | none (required) | The folder searched for `.md` files. Hidden folders and `node_modules` are skipped; symlinked folders are followed. |
 | Neovim Command | `nvim` | A command name or an absolute path. Use a wrapper script if you want a separate config, for example `NVIM_APPNAME=notes exec nvim "$@"`. |
-| Open In | Quick Terminal | **Quick Terminal** opens the note over Rex's Quick Terminal, which takes its position and size from Rex's settings, and leaves the main window on its current session. **Session** opens a centered 65% × 75% pane in the Rex Session and switches the main window to it. |
+| Open In | Quick Terminal | **Quick Terminal** opens the note as a zoomed pane in Rex's Quick Terminal, which takes its position and size from Rex's settings, and leaves the main window on its current session. **Session** opens the note in a new tab of the Rex Session and shows that tab in the main window. |
 | Rex Session | `notes` | The session used by the **Session** option. It is created on first use. |
-| Extra PATH | none | Colon-separated directories searched first for `nvim` and `rex`, and added to the front of the pane's `PATH`. |
+| Extra PATH | none | Colon-separated directories searched first for `nvim` and `rex`. |
 | Rex CLI Path | none | Only needed if `rex` is neither inside the Rex app nor on `PATH`. |
 | Obsidian Vault Name | the folder name | Used for `obsidian://` links. |
 
-Raycast starts extensions with a minimal `PATH`. The extension adds the usual
-install locations itself: Homebrew, `/usr/local`, MacPorts, `~/.local/bin`,
-`~/bin`, Nix profiles, mise and asdf shims, and bob's `nvim-bin`. Anything else
-goes in **Extra PATH**.
+Raycast starts extensions with a minimal `PATH`, so to find `nvim` and `rex` the
+extension also searches the usual install locations: Homebrew, `/usr/local`,
+MacPorts, `~/.local/bin`, `~/bin`, Nix profiles, mise and asdf shims, and bob's
+`nvim-bin`. Anything else goes in **Extra PATH**. The pane itself starts in your
+login shell's environment, like any other Rex terminal, so Neovim and its
+plugins see your normal `PATH`.
 
 ## Optional: a cleaner pane in Neovim
 
@@ -89,25 +93,30 @@ example, in a lazy.nvim spec:
 2. Finds `rex` and your Neovim, starts Rex if it is not running, and waits up to
    5 seconds for its server.
 3. With **Open In** set to Quick Terminal (the default):
-   1. activates Rex, and reads which session and window the Quick Terminal
-      shows from Rex's preferences. If that fails, it uses the session
+   1. activates Rex, and reads which session and tab the Quick Terminal shows
+      from Rex's preferences. (The panel always shows its remembered tab, so
+      the note has to go into that one.) If that fails, it uses the session
       labelled `quick-terminal`;
-   2. runs `rex do assets/quick-edit.lua`, which covers that window with a
-      floating layer running `nvim -n -i NONE <note>` with `QUICK_NOTE=1`
-      (no swap file, no shada writes). Your Quick Terminal shells are still
-      underneath;
-   3. toggles the Quick Terminal into view. Rex only offers a toggle, and with
-      Rex active it hides a panel that already has focus. So if the first
-      toggle hides the panel, the extension toggles it again, and the panel
-      comes back with the note focused.
-4. With **Open In** set to Session, the script uses the session it runs in
-   (only when started from inside Rex) or the **Rex Session** session. It
-   creates that session the first time, opens a centered 65% × 75% layer,
-   switches the main window to it, and brings Rex to the front.
+   2. opens the note as a pane in that tab and zooms it to fill the panel:
+      ```sh
+      rex split -s <quick terminal> -w <its tab> --label <note> \
+        --env QUICK_NOTE=1 -c <vault> -- nvim -n -i NONE <note>
+      rex zoom -s <quick terminal> -b <new pane> --on
+      ```
+      `-n -i NONE` means no swap file and no shada writes. It is an ordinary
+      pane: moving focus to your other panes unzooms it, `ctrl+a z` (or your
+      zoom key) toggles it, and quitting Neovim closes it and restores your
+      layout;
+   3. shows the Quick Terminal with `client.quick_terminal.toggle`, Rex's only
+      Quick Terminal action. With Rex active, the toggle hides a panel that
+      already has focus, so if the first toggle hides it, the extension
+      toggles again and the panel comes back with the note focused.
+4. With **Open In** set to Session, it creates the **Rex Session** session the
+   first time (`rex new`), opens the note in a new tab there (`rex run`),
+   shows that tab in the main window (`session.select`), and brings Rex to the
+   front. Quitting Neovim closes the tab.
 5. Closes Raycast. If anything fails, Raycast stays open and shows the reason
    in a toast.
-
-Quitting Neovim (`:wq`) closes the terminal, and the layer disappears.
 
 ## Troubleshooting
 
@@ -115,14 +124,17 @@ Quitting Neovim (`:wq`) closes the terminal, and the layer disappears.
   (`command -v nvim` in your shell), or add its folder to **Extra PATH**.
 - **"Rex CLI not found".** Make sure Rex is installed, or set **Rex CLI Path**.
 - **"Rex server did not answer".** Open Rex once by hand, then try again.
-- **The pane opens but nothing shows.** Remote Control is off, so the Quick
-  Terminal toggle (or `session.select`) is ignored.
+- **"Rex refused …".** Remote Control is off, so Rex ignores the Quick Terminal
+  toggle and `session.select`. The pane has still been created.
 - **"No Quick Terminal session found".** Open the Quick Terminal in Rex once
   so it creates its session, then try again.
+- **Several notes are open at once.** Each quick edit adds its own split.
+  Unzoom to see them all; quitting Neovim in each one closes it.
 - **The note opens in the wrong place.** The Quick Terminal's position and size
   come from Rex → Settings → Quick Terminal, not from this extension.
-- **LSP or plugins in the pane can't find tools.** Add their folders to
-  **Extra PATH**. They are prepended to the pane's `PATH`.
+- **LSP or plugins in the pane can't find tools.** The pane uses your login
+  shell's `PATH`; add the folders there (for example in `~/.zprofile`), the
+  same as for any other Rex terminal.
 - **Icons show as boxes.** Your config uses Nerd Font icons and the terminal
   font is not a Nerd Font.
 

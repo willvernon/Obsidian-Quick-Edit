@@ -42,14 +42,14 @@
       "type": "dropdown",
       "required": false,
       "default": "quickTerminal",
-      "description": "Quick Terminal opens the note over Rex's Quick Terminal and leaves the main window alone. Session opens a centered pane in the Rex Session and switches the main window to it.",
+      "description": "Quick Terminal opens the note as a zoomed pane in Rex's Quick Terminal and leaves the main window alone. Session opens it in a new tab of the Rex Session and shows that tab in the main window.",
       "data": [
         {
           "title": "Quick Terminal",
           "value": "quickTerminal"
         },
         {
-          "title": "Session (centered pane)",
+          "title": "Session (new tab)",
           "value": "session"
         }
       ]
@@ -65,7 +65,7 @@
     {
       "name": "extraPath",
       "title": "Extra PATH",
-      "description": "Colon-separated directories to search first for nvim and rex, and to prepend to the pane's PATH.",
+      "description": "Colon-separated directories to search first for nvim and rex. The pane itself uses your login shell's PATH.",
       "type": "textfield",
       "required": false
     },

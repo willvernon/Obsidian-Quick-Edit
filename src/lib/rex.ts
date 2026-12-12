@@ -1,4 +1,3 @@
-import { environment } from "@raycast/api";
 import { execFile } from "node:child_process";
 import { constants, promises as fs } from "node:fs";
 import { homedir } from "node:os";
@@ -13,7 +12,8 @@ const REX_BUNDLED_CLI = path.join(
   "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
 );
 
-const SYSTEM_DIRS = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+/** The label Rex gives the Quick Terminal's session. */
+const QUICK_TERMINAL_LABEL = "quick-terminal";
 
 const SERVER_WAIT_MS = 5000;
 const SERVER_POLL_MS = 200;
@@ -21,6 +21,7 @@ const ACTIVATE_WAIT_MS = 300;
 // How long a toggle may take to hide the Quick Terminal before we treat it
 // as having stayed up.
 const HIDE_WAIT_MS = 500;
+const HIDE_POLL_MS = 100;
 
 export interface QuickEditOptions {
   /** The note to open. */
@@ -31,13 +32,242 @@ export interface QuickEditOptions {
   nvim: string;
   /** Where the pane opens. */
   target: "quickTerminal" | "session";
-  /** Label of the Rex session that hosts the pane, for the session target. */
+  /** Label of the Rex session for the session target. */
   session: string;
-  /** Colon-separated directories searched before the defaults. */
+  /** Colon-separated directories searched first for nvim and rex. */
   extraPath?: string;
   /** Optional explicit path to the rex CLI. */
   rexPath?: string;
 }
+
+/** What both targets need to open the note. */
+interface Context {
+  rex: string;
+  env: NodeJS.ProcessEnv;
+  nvim: string;
+  file: string;
+  vault: string;
+  /** Pane label: the note's name without .md. */
+  label: string;
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+
+function run(
+  file: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { env }, (error, stdout, stderr) => {
+      if (error !== null) {
+        reject(new Error(stderr.trim() || stdout.trim() || error.message));
+      } else {
+        resolve(stdout);
+      }
+    });
+  });
+}
+
+const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+async function runJson<T>(
+  ctx: Pick<Context, "rex" | "env">,
+  args: string[],
+): Promise<T> {
+  return JSON.parse(await run(ctx.rex, args, ctx.env)) as T;
+}
+
+export function expandHome(input: string): string {
+  if (input === "~") return homedir();
+  if (input.startsWith("~/")) return path.join(homedir(), input.slice(2));
+  return input;
+}
+
+/**
+ * Raycast hands extensions a minimal PATH, so search the user's extra
+ * directories and the usual install locations for Homebrew, MacPorts, Nix,
+ * mise, asdf, and bob when looking for nvim and rex. The pane itself runs in
+ * the user's login-shell environment, so this PATH never reaches it.
+ */
+export function searchPath(extraPath?: string): string[] {
+  const home = homedir();
+  const user = process.env.USER ?? "";
+  const candidates = [
+    ...(extraPath ?? "").split(":").map((dir) => expandHome(dir.trim())),
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    "/opt/local/bin",
+    path.join(home, ".local/bin"),
+    path.join(home, "bin"),
+    path.join(home, ".nix-profile/bin"),
+    `/etc/profiles/per-user/${user}/bin`,
+    "/run/current-system/sw/bin",
+    "/nix/var/nix/profiles/default/bin",
+    path.join(home, ".local/share/mise/shims"),
+    path.join(home, ".asdf/shims"),
+    path.join(home, ".local/share/bob/nvim-bin"),
+    ...(process.env.PATH ?? "").split(":"),
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+  ];
+  return [...new Set(candidates.filter((dir) => dir.length > 0))];
+}
+
+async function isExecutable(file: string): Promise<boolean> {
+  try {
+    const stat = await fs.stat(file);
+    if (!stat.isFile()) return false;
+    await fs.access(file, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Resolve a command name or path to an absolute executable, or undefined. */
+export async function resolveExecutable(
+  command: string,
+  dirs: string[],
+): Promise<string | undefined> {
+  const expanded = expandHome(command.trim());
+  if (expanded.includes("/")) {
+    const absolute = path.resolve(expanded);
+    return (await isExecutable(absolute)) ? absolute : undefined;
+  }
+  for (const dir of dirs) {
+    const candidate = path.join(dir, expanded);
+    if (await isExecutable(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function isInside(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return (
+    relative !== "" &&
+    relative !== ".." &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Rex app and server
+
+/** Start Rex if needed and wait until its server answers. */
+async function ensureRexServer(
+  rex: string,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  try {
+    await run(rex, ["ls"], env);
+    return;
+  } catch {
+    // Not running yet; start the app below.
+  }
+  try {
+    await run("/usr/bin/open", ["-g", "-b", REX_BUNDLE_ID], env);
+  } catch (error) {
+    throw new Error(`Cannot start Rex: ${(error as Error).message}`);
+  }
+  const deadline = Date.now() + SERVER_WAIT_MS;
+  while (Date.now() < deadline) {
+    await sleep(SERVER_POLL_MS);
+    try {
+      await run(rex, ["ls"], env);
+      return;
+    } catch {
+      // Keep waiting.
+    }
+  }
+  throw new Error(
+    `Rex server did not answer within ${SERVER_WAIT_MS / 1000} seconds`,
+  );
+}
+
+async function activateRex(env: NodeJS.ProcessEnv): Promise<void> {
+  await run("/usr/bin/open", ["-b", REX_BUNDLE_ID], env).catch(() => {
+    // Not worth failing over; the pane exists either way.
+  });
+}
+
+interface ClientList {
+  clients?: {
+    client_id: string;
+    info?: { kind?: string; platform?: string };
+    principal?: { transport?: string };
+  }[];
+}
+
+/**
+ * The Rex app on this Mac, as a client id for `rex -C`. Other devices (an
+ * iPhone, another Mac) may be connected too; the local app is the one on
+ * the server's Unix socket.
+ */
+async function localAppClient(ctx: Context): Promise<string> {
+  const { clients = [] } = await runJson<ClientList>(ctx, [
+    "client",
+    "ls",
+    "--json",
+  ]);
+  const apps = clients.filter(
+    (client) =>
+      client.info?.kind === "app" && client.info?.platform === "macos",
+  );
+  const local =
+    apps.find((client) => client.principal?.transport === "unix") ?? apps[0];
+  if (local === undefined) {
+    throw new Error("The Rex app is not connected. Open Rex and try again.");
+  }
+  return local.client_id;
+}
+
+/** Run an app action. Needs Remote Control in Rex's settings. */
+async function appAction(
+  ctx: Context,
+  client: string,
+  action: string,
+  args: string[] = [],
+): Promise<void> {
+  try {
+    await run(ctx.rex, ["-C", client, "do", action, ...args], ctx.env);
+  } catch (error) {
+    throw new Error(
+      `Rex refused ${action} (${(error as Error).message}). Turn on Remote Control in Rex → Settings → Privacy.`,
+    );
+  }
+}
+
+/** The command that opens the note: `-- nvim -n -i NONE <note>`. */
+function noteCommand(ctx: Context): string[] {
+  // -n: no swap file; -i NONE: leave shada alone for a throwaway pane.
+  return ["--", ctx.nvim, "-n", "-i", "NONE", ctx.file];
+}
+
+/**
+ * Options shared by `rex split` and `rex run`. The pane runs in the user's
+ * login-shell environment (Rex's default), so it gets their normal PATH;
+ * QUICK_NOTE=1 tells their Neovim config this is a throwaway prose pane.
+ */
+function paneOptions(ctx: Context): string[] {
+  return [
+    "--label",
+    ctx.label,
+    "--env",
+    "QUICK_NOTE=1",
+    "-c",
+    ctx.vault,
+    "--json",
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// Quick Terminal target
 
 interface QuickTerminalTarget {
   sessionId?: string;
@@ -62,10 +292,11 @@ function plistJson(plist: string, key: string): unknown {
 }
 
 /**
- * The Rex app remembers which session and window its Quick Terminal shows in
- * its preferences. The API has no call for it, so read them from there. Any
- * failure returns an empty target, and the script falls back to the session
- * labelled "quick-terminal".
+ * The Rex app remembers which session and tab its Quick Terminal shows in
+ * its preferences; the CLI has no command for it. The tab matters: the panel
+ * always shows its remembered tab, so a pane added to any other tab of the
+ * session would never appear. Any failure returns an empty target, and the
+ * caller falls back to the session labelled "quick-terminal".
  */
 async function readQuickTerminalTarget(
   env: NodeJS.ProcessEnv,
@@ -113,30 +344,20 @@ async function isQuickTerminalVisible(
   }
 }
 
-const TOGGLE_QUICK_TERMINAL_LUA = `
-local clients = rex.call("client.list", { kinds = { "app" } })
-for _, client in ipairs((clients or {}).clients or {}) do
-  rex.client.perform{ client_id = client.client_id, action = "client.quick_terminal.toggle" }
-end
-`;
-
 /**
- * Bring the Quick Terminal up with keyboard focus. Rex only offers a
- * toggle, and it is focus-aware: with Rex active it hides a focused panel
- * and otherwise shows and focuses it. Rex is already active (see quickEdit),
+ * Bring the Quick Terminal up with keyboard focus. Rex's only Quick Terminal
+ * action is a toggle, and it is focus-aware: with Rex active it hides a
+ * focused panel and otherwise shows and focuses it. Rex is already active,
  * but the panel may or may not have focus, so toggle once, and if that hid
  * the panel, toggle again to bring it back focused.
  */
-async function showQuickTerminal(
-  rex: string,
-  env: NodeJS.ProcessEnv,
-): Promise<void> {
-  const toggle = () => run(rex, ["do", "-e", TOGGLE_QUICK_TERMINAL_LUA], env);
+async function showQuickTerminal(ctx: Context, client: string): Promise<void> {
+  const toggle = () => appAction(ctx, client, "client.quick_terminal.toggle");
   await toggle();
   const deadline = Date.now() + HIDE_WAIT_MS;
   while (Date.now() < deadline) {
-    await sleep(SERVER_POLL_MS / 2);
-    const visible = await isQuickTerminalVisible(env);
+    await sleep(HIDE_POLL_MS);
+    const visible = await isQuickTerminalVisible(ctx.env);
     if (visible === undefined) return;
     if (!visible) {
       await toggle();
@@ -145,141 +366,99 @@ async function showQuickTerminal(
   }
 }
 
-export function expandHome(input: string): string {
-  if (input === "~") return homedir();
-  if (input.startsWith("~/")) return path.join(homedir(), input.slice(2));
-  return input;
+/**
+ * Open the note as a zoomed pane in the Quick Terminal:
+ *
+ *   rex split -s <quick terminal> -w <its tab> ... -- nvim <note>
+ *   rex zoom  -s <quick terminal> -b <new pane> --on
+ *
+ * then show the panel. The zoomed pane fills the panel, but it is an ordinary
+ * pane: moving focus to another pane unzooms it, and quitting Neovim closes
+ * it and restores the layout. The main window keeps its session.
+ */
+async function openInQuickTerminal(ctx: Context): Promise<void> {
+  // The toggle only gives the panel keyboard focus while Rex is the active
+  // app, so activate Rex before anything else.
+  await activateRex(ctx.env);
+  await sleep(ACTIVATE_WAIT_MS);
+
+  const target = await readQuickTerminalTarget(ctx.env);
+  const session = target.sessionId ?? QUICK_TERMINAL_LABEL;
+  const split = (window?: string) =>
+    runJson<{ block_ids?: string[] }>(ctx, [
+      "split",
+      "-s",
+      session,
+      ...(window ? ["-w", window] : []),
+      ...paneOptions(ctx),
+      ...noteCommand(ctx),
+    ]);
+
+  let created;
+  try {
+    created = await split(target.windowId);
+  } catch (error) {
+    if (target.windowId === undefined) {
+      throw new Error(
+        `No Quick Terminal session found. Open the Quick Terminal in Rex once, then try again. (${(error as Error).message})`,
+      );
+    }
+    // The remembered tab may be gone; use the session's active tab.
+    created = await split();
+  }
+  const block = created.block_ids?.[0];
+  if (block === undefined) throw new Error("rex split returned no pane");
+
+  await run(ctx.rex, ["zoom", "-s", session, "-b", block, "--on"], ctx.env);
+  await showQuickTerminal(ctx, await localAppClient(ctx));
 }
+
+// ---------------------------------------------------------------------------
+// Session target
 
 /**
- * GUI apps hand their children a minimal PATH, so rebuild one from the
- * user's extra directories, the inherited PATH, and the usual install
- * locations for Homebrew, MacPorts, Nix, mise, asdf, and bob.
+ * Open the note in a new tab of a dedicated session in the main window:
+ *
+ *   rex new <label>                       (first time only)
+ *   rex run -s <session> ... -- nvim <note>
+ *   rex -C <app> do session.select session_id=... window_id=...
+ *
+ * Quitting Neovim closes the tab.
  */
-export function searchPath(extraPath?: string): string[] {
-  const home = homedir();
-  const user = process.env.USER ?? "";
-  const candidates = [
-    ...(extraPath ?? "").split(":").map((dir) => expandHome(dir.trim())),
-    "/opt/homebrew/bin",
-    "/opt/homebrew/sbin",
-    "/usr/local/bin",
-    "/opt/local/bin",
-    path.join(home, ".local/bin"),
-    path.join(home, "bin"),
-    path.join(home, ".nix-profile/bin"),
-    `/etc/profiles/per-user/${user}/bin`,
-    "/run/current-system/sw/bin",
-    "/nix/var/nix/profiles/default/bin",
-    path.join(home, ".local/share/mise/shims"),
-    path.join(home, ".asdf/shims"),
-    path.join(home, ".local/share/bob/nvim-bin"),
-    ...(process.env.PATH ?? "").split(":"),
-    ...SYSTEM_DIRS,
-  ];
-  return [...new Set(candidates.filter((dir) => dir.length > 0))];
+async function openInSession(ctx: Context, label: string): Promise<void> {
+  const { sessions = [] } = await runJson<{
+    sessions?: { session_id: string; label?: string }[];
+  }>(ctx, ["ls", "--json"]);
+  let session = sessions.find((s) => s.label === label)?.session_id;
+  if (session === undefined) {
+    const created = await runJson<{ session_id?: string }>(ctx, [
+      "new",
+      label,
+      "-c",
+      ctx.vault,
+      "--json",
+    ]);
+    session = created.session_id;
+    if (session === undefined) throw new Error("rex new returned no session");
+  }
+
+  const tab = await runJson<{ window_id?: string }>(ctx, [
+    "run",
+    "-s",
+    session,
+    ...paneOptions(ctx),
+    ...noteCommand(ctx),
+  ]);
+
+  const select = ["session_id=" + session];
+  if (tab.window_id) select.push("window_id=" + tab.window_id);
+  await appAction(ctx, await localAppClient(ctx), "session.select", select);
+  await activateRex(ctx.env);
 }
 
-async function isExecutable(file: string): Promise<boolean> {
-  try {
-    const stat = await fs.stat(file);
-    if (!stat.isFile()) return false;
-    await fs.access(file, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
+// ---------------------------------------------------------------------------
 
-async function existingDirs(dirs: string[]): Promise<string[]> {
-  const found: string[] = [];
-  for (const dir of dirs) {
-    try {
-      if ((await fs.stat(dir)).isDirectory()) found.push(dir);
-    } catch {
-      // Skip directories that do not exist.
-    }
-  }
-  return found;
-}
-
-/** Resolve a command name or path to an absolute executable, or undefined. */
-export async function resolveExecutable(
-  command: string,
-  dirs: string[],
-): Promise<string | undefined> {
-  const expanded = expandHome(command.trim());
-  if (expanded.includes("/")) {
-    const absolute = path.resolve(expanded);
-    return (await isExecutable(absolute)) ? absolute : undefined;
-  }
-  for (const dir of dirs) {
-    const candidate = path.join(dir, expanded);
-    if (await isExecutable(candidate)) return candidate;
-  }
-  return undefined;
-}
-
-function run(
-  file: string,
-  args: string[],
-  env: NodeJS.ProcessEnv,
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(file, args, { env }, (error, stdout, stderr) => {
-      if (error !== null) {
-        reject(new Error(stderr.trim() || stdout.trim() || error.message));
-      } else {
-        resolve(stdout);
-      }
-    });
-  });
-}
-
-const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
-
-/** Start Rex if needed and wait until its server answers. */
-async function ensureRexServer(
-  rex: string,
-  env: NodeJS.ProcessEnv,
-): Promise<void> {
-  try {
-    await run(rex, ["ls"], env);
-    return;
-  } catch {
-    // Not running yet; start the app below.
-  }
-  try {
-    await run("/usr/bin/open", ["-g", "-b", REX_BUNDLE_ID], env);
-  } catch (error) {
-    throw new Error(`Cannot start Rex: ${(error as Error).message}`);
-  }
-  const deadline = Date.now() + SERVER_WAIT_MS;
-  while (Date.now() < deadline) {
-    await sleep(SERVER_POLL_MS);
-    try {
-      await run(rex, ["ls"], env);
-      return;
-    } catch {
-      // Keep waiting.
-    }
-  }
-  throw new Error(
-    `Rex server did not answer within ${SERVER_WAIT_MS / 1000} seconds`,
-  );
-}
-
-function isInside(parent: string, child: string): boolean {
-  const relative = path.relative(parent, child);
-  return (
-    relative !== "" &&
-    relative !== ".." &&
-    !relative.startsWith(`..${path.sep}`) &&
-    !path.isAbsolute(relative)
-  );
-}
-
-/** Open one note in a floating Neovim layer in Rex. Rejects with a reason. */
+/** Open one note in Neovim in Rex. Rejects with a reason. */
 export async function quickEdit(options: QuickEditOptions): Promise<void> {
   const file = path.resolve(expandHome(options.file));
   const vault = path.resolve(expandHome(options.vault));
@@ -298,9 +477,8 @@ export async function quickEdit(options: QuickEditOptions): Promise<void> {
   const dirs = searchPath(options.extraPath);
   const env = { ...process.env, PATH: dirs.join(":") };
 
-  const rexCandidates = [options.rexPath?.trim(), REX_BUNDLED_CLI, "rex"];
   let rex: string | undefined;
-  for (const candidate of rexCandidates) {
+  for (const candidate of [options.rexPath?.trim(), REX_BUNDLED_CLI, "rex"]) {
     if (!candidate) continue;
     rex = await resolveExecutable(candidate, dirs);
     if (rex !== undefined) break;
@@ -319,46 +497,17 @@ export async function quickEdit(options: QuickEditOptions): Promise<void> {
 
   await ensureRexServer(rex, env);
 
-  const quickTerminal = options.target !== "session";
-  let quickTerminalArgs = {};
-  if (quickTerminal) {
-    // Rex's toggle only gives the panel keyboard focus while Rex is the
-    // active app; from another app it leaves a visible panel unfocused.
-    // Activate Rex first; showQuickTerminal toggles once the layer exists.
-    await run("/usr/bin/open", ["-b", REX_BUNDLE_ID], env).catch(() => {
-      // Still worth trying; the panel just may not get focus.
-    });
-    await sleep(ACTIVATE_WAIT_MS);
-    const target = await readQuickTerminalTarget(env);
-    quickTerminalArgs = {
-      qt_session: target.sessionId,
-      qt_window: target.windowId,
-    };
-  }
-
-  const script = path.join(environment.assetsPath, "quick-edit.lua");
-  const payload = JSON.stringify({
-    file,
-    cwd: vault,
+  const ctx: Context = {
+    rex,
+    env,
     nvim,
-    target: quickTerminal ? "quick_terminal" : "session",
-    ...quickTerminalArgs,
-    session: options.session.trim() || "notes",
-    // The pane's shell already has the system directories; prepend only the
-    // user and package-manager ones that exist, so plugins find their tools.
-    path_prepend: await existingDirs(
-      dirs.filter((dir) => !SYSTEM_DIRS.includes(dir)),
-    ),
-  });
-  await run(rex, ["do", script, "--args", payload], env);
-
-  if (quickTerminal) {
-    await showQuickTerminal(rex, env);
-    return;
+    file,
+    vault,
+    label: path.basename(file).replace(/\.md$/i, ""),
+  };
+  if (options.target === "session") {
+    await openInSession(ctx, options.session.trim() || "notes");
+  } else {
+    await openInQuickTerminal(ctx);
   }
-
-  // Bring Rex to the front now that the pane exists.
-  await run("/usr/bin/open", ["-b", REX_BUNDLE_ID], env).catch(() => {
-    // The pane is open; failing to raise the window is not worth a toast.
-  });
 }
