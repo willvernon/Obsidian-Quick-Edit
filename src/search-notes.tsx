@@ -11,9 +11,8 @@ import {
   showToast,
   Keyboard,
 } from "@raycast/api";
-import { execFile } from "node:child_process";
-import { homedir } from "node:os";
 import * as path from "node:path";
+import { quickEdit } from "./lib/rex";
 import {
   keywordsFor,
   readPreview,
@@ -24,20 +23,12 @@ import {
 
 interface VaultPreferences {
   vaultPath: string;
-  bridgeScriptPath: string;
+  nvimCommand: string;
+  openIn: "quickTerminal" | "session";
+  sessionLabel: string;
+  extraPath?: string;
+  rexPath?: string;
   vaultName?: string;
-}
-
-const PREFERENCE_PATH = [
-  "/opt/homebrew/bin",
-  "/usr/local/bin",
-  path.join(homedir(), ".local/bin"),
-].join(":");
-
-function expandHome(input: string): string {
-  if (input === "~") return homedir();
-  if (input.startsWith("~/")) return path.join(homedir(), input.slice(2));
-  return input;
 }
 
 export default function Command() {
@@ -101,33 +92,36 @@ export default function Command() {
       });
   }, [selectedNote, previews]);
 
-  const quickEdit = useCallback(
-    (note: VaultNote) => {
-      const bridge = expandHome(preferences.bridgeScriptPath);
-      const env = {
-        ...process.env,
-        PATH: process.env.PATH
-          ? `${PREFERENCE_PATH}:${process.env.PATH}`
-          : PREFERENCE_PATH,
-      };
-      const child = execFile(
-        bridge,
-        [note.fullPath, vaultPath],
-        { env },
-        (error, _stdout, stderr) => {
-          if (error !== null) {
-            showToast(
-              Toast.Style.Failure,
-              "Failed to open note in Rex",
-              stderr.trim() || error.message,
-            );
-          }
-        },
-      );
-      child.unref?.();
-      void closeMainWindow();
+  const openInRex = useCallback(
+    async (note: VaultNote) => {
+      // Wait for Rex before closing, so a failure can still show its toast.
+      const toast = await showToast(Toast.Style.Animated, "Opening in Rex…");
+      try {
+        await quickEdit({
+          file: note.fullPath,
+          vault: vaultPath,
+          nvim: preferences.nvimCommand,
+          target: preferences.openIn,
+          session: preferences.sessionLabel,
+          extraPath: preferences.extraPath,
+          rexPath: preferences.rexPath,
+        });
+        await toast.hide();
+        await closeMainWindow();
+      } catch (error) {
+        toast.style = Toast.Style.Failure;
+        toast.title = "Failed to open note in Rex";
+        toast.message = (error as Error).message;
+      }
     },
-    [preferences.bridgeScriptPath, vaultPath],
+    [
+      vaultPath,
+      preferences.nvimCommand,
+      preferences.openIn,
+      preferences.sessionLabel,
+      preferences.extraPath,
+      preferences.rexPath,
+    ],
   );
 
   return (
@@ -182,7 +176,7 @@ export default function Command() {
                 <Action
                   title="Quick Edit in Rex"
                   icon={Icon.Pencil}
-                  onAction={() => quickEdit(note)}
+                  onAction={() => openInRex(note)}
                 />
                 <Action.Open
                   title="Open in Obsidian"

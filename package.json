@@ -29,12 +29,52 @@
       "required": true
     },
     {
-      "name": "bridgeScriptPath",
-      "title": "Bridge Script",
-      "description": "Executable that opens a note in Rex. Expandable ~ is fine.",
+      "name": "nvimCommand",
+      "title": "Neovim Command",
+      "description": "Command name or absolute path of the Neovim to run. ~ is expanded.",
       "type": "textfield",
-      "required": true,
-      "default": "~/.local/bin/rex-quick-edit"
+      "required": false,
+      "default": "nvim"
+    },
+    {
+      "name": "openIn",
+      "title": "Open In",
+      "type": "dropdown",
+      "required": false,
+      "default": "quickTerminal",
+      "description": "Quick Terminal opens the note over Rex's Quick Terminal and leaves the main window alone. Session opens a centered pane in the Rex Session and switches the main window to it.",
+      "data": [
+        {
+          "title": "Quick Terminal",
+          "value": "quickTerminal"
+        },
+        {
+          "title": "Session (centered pane)",
+          "value": "session"
+        }
+      ]
+    },
+    {
+      "name": "sessionLabel",
+      "title": "Rex Session",
+      "description": "Label of the Rex session for the Session option. Created on first use.",
+      "type": "textfield",
+      "required": false,
+      "default": "notes"
+    },
+    {
+      "name": "extraPath",
+      "title": "Extra PATH",
+      "description": "Colon-separated directories to search first for nvim and rex, and to prepend to the pane's PATH.",
+      "type": "textfield",
+      "required": false
+    },
+    {
+      "name": "rexPath",
+      "title": "Rex CLI Path",
+      "description": "Only needed if the rex CLI is somewhere unusual. Defaults to the one inside the Rex app.",
+      "type": "textfield",
+      "required": false
     },
     {
       "name": "vaultName",
@@ -56,7 +96,7 @@
   },
   "devDependencies": {
     "@raycast/eslint-config": "^2.2.0",
-    "@types/node": "26.6.5",
+    "@types/node": "^22.20.7",
     "@types/react": "19.3.0",
     "eslint": "^9.0.0",
     "prettier": "^3.0.0",

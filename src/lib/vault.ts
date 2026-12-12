@@ -31,7 +31,7 @@ const IGNORED = new Set(["node_modules"]);
 /** Walk the vault and return every .md file, newest first. */
 export async function scanVault(vaultPath: string): Promise<VaultNote[]> {
   const notes: VaultNote[] = [];
-  await walk(vaultPath, "", notes);
+  await walk(vaultPath, "", notes, new Set());
   notes.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return notes;
 }
@@ -40,8 +40,19 @@ async function walk(
   root: string,
   relative: string,
   notes: VaultNote[],
+  visited: Set<string>,
 ): Promise<void> {
   const directory = path.join(root, relative);
+  // Symlinked folders are followed; the real path guards against loops.
+  let real;
+  try {
+    real = await fs.realpath(directory);
+  } catch {
+    return;
+  }
+  if (visited.has(real)) return;
+  visited.add(real);
+
   let entries;
   try {
     entries = await fs.readdir(directory, { withFileTypes: true });
@@ -52,16 +63,17 @@ async function walk(
     const name = entry.name;
     if (name.startsWith(".") || IGNORED.has(name)) continue;
     const relativePath = relative ? `${relative}/${name}` : name;
-    if (entry.isDirectory()) {
-      await walk(root, relativePath, notes);
-    } else if (entry.isFile() && name.toLowerCase().endsWith(".md")) {
-      const fullPath = path.join(root, relativePath);
-      let stat;
-      try {
-        stat = await fs.stat(fullPath);
-      } catch {
-        continue;
-      }
+    const fullPath = path.join(root, relativePath);
+    let stat;
+    try {
+      // stat, not the Dirent type, so symlinks resolve to their targets.
+      stat = await fs.stat(fullPath);
+    } catch {
+      continue;
+    }
+    if (stat.isDirectory()) {
+      await walk(root, relativePath, notes, visited);
+    } else if (stat.isFile() && name.toLowerCase().endsWith(".md")) {
       const title = name.slice(0, -3);
       notes.push({
         title,
@@ -81,8 +93,14 @@ export function readPreview(note: VaultNote): Promise<NotePreview> {
   const key = `${note.fullPath}:${note.mtimeMs}`;
   let preview = previews.get(key);
   if (preview === undefined) {
+    // Keep only the current version of each note, and forget failures so
+    // the next selection retries.
+    for (const cached of previews.keys()) {
+      if (cached.startsWith(`${note.fullPath}:`)) previews.delete(cached);
+    }
     preview = loadPreview(note.fullPath);
     previews.set(key, preview);
+    preview.catch(() => previews.delete(key));
   }
   return preview;
 }
