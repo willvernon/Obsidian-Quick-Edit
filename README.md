@@ -39,8 +39,9 @@ drives Rex only through its documented CLI (`rex split`, `rex zoom`, `rex run`,
    `ray develop` adds the extension to Raycast. It stays installed after you
    stop the dev server.
 2. In Rex, turn on **Remote Control** (Settings → Privacy) so the extension can
-   show the Quick Terminal (or switch sessions). Without it the pane still
-   opens, but unseen.
+   show the Quick Terminal (or switch sessions). If Remote Control is off, the
+   extension closes the pane it created and reports the error so hidden panes
+   don't pile up.
 3. Optional: in Rex → Settings → Quick Terminal, pin it to the edge you want
    (top, for example) and set its size. Notes open wherever it lives.
 4. Open Raycast → Extensions → Vault Quick and set **Vault** to your notes
@@ -84,6 +85,37 @@ example, in a lazy.nvim spec:
 { "nvim-lualine/lualine.nvim", cond = function() return vim.env.QUICK_NOTE ~= "1" end }
 ```
 
+## Optional: Obsidian-style rendering in Neovim
+
+Out of the box, Neovim shows a note as raw Markdown: `#` marks, `**`, and
+`- [ ]` stay visible. For something closer to Obsidian's Live Preview, add
+[render-markdown.nvim](https://github.com/MeanderingProgrammer/render-markdown.nvim).
+It styles headings and hides their `#` marks, and draws code blocks, tables,
+quotes, callouts, and checkboxes in place. The line under the cursor shows the
+raw Markdown so you can edit it. For example, with lazy.nvim:
+
+```lua
+{
+  "MeanderingProgrammer/render-markdown.nvim",
+  ft = "markdown",
+  dependencies = { "nvim-treesitter/nvim-treesitter", "nvim-tree/nvim-web-devicons" },
+  opts = { file_types = { "markdown" } },
+}
+```
+
+- It needs the `markdown` and `markdown_inline` treesitter parsers, and a Nerd
+  Font for its icons.
+- It works in every Markdown buffer, not just the quick-edit pane.
+- If you use obsidian.nvim, set `ui = { enable = false }` in its setup so the
+  two don't draw over each other. obsidian.nvim's links, completion, and daily
+  notes keep working. Remove headlines.nvim if you have it, since it styles the
+  same things.
+- Its colors come from your colorscheme. To match your Obsidian theme instead,
+  set its highlight groups (`RenderMarkdownH1`–`H6`, `RenderMarkdownCode`,
+  `RenderMarkdownQuote`, and so on; the plugin's README lists them all)
+  from your theme's CSS variables, in a `ColorScheme` autocmd so a colorscheme
+  reload doesn't reset them.
+
 ## How an edit goes
 
 `Enter` on a note (**Quick Edit in Rex**):
@@ -113,10 +145,11 @@ example, in a lazy.nvim spec:
       put and Rex's main window is never raised. The toggle hides a panel
       that already has focus, so if the first toggle hides it, the extension
       toggles again and the panel comes back with the note focused.
-4. With **Open In** set to Session, it creates the **Rex Session** session the
-   first time (`rex new`), opens the note in a new tab there (`rex run`),
-   shows that tab in the main window (`session.select`), and brings Rex to the
-   front. Quitting Neovim closes the tab.
+4. With **Open In** set to Session, it creates the **Rex Session** directly with
+   the note in its first tab on first use (`rex new -- nvim ...`) or opens a
+   new tab in the existing session (`rex run`), shows that tab in the main
+   window (`session.select`), and brings Rex to the front. Quitting Neovim
+   closes the tab.
 5. Closes Raycast. If anything fails, Raycast stays open and shows the reason
    in a toast.
 
@@ -127,8 +160,9 @@ example, in a lazy.nvim spec:
 - **"Rex CLI not found".** Make sure Rex is installed, or set **Rex CLI Path**.
 - **"Rex server did not answer".** Open Rex once by hand, then try again.
 - **"Rex refused …".** Remote Control is off, so Rex ignores the Quick Terminal
-  toggle and `session.select`. The pane has still been created.
-- **"No Quick Terminal session found".** Open the Quick Terminal in Rex once
+  toggle and `session.select`. The extension closes the pane/tab it created so
+  retries don't leave hidden Neovim instances behind.
+- **"Cannot open Quick Terminal pane".** Open the Quick Terminal in Rex once
   so it creates its session, then try again.
 - **Several notes are open at once.** Each quick edit adds its own split.
   Unzoom to see them all; quitting Neovim in each one closes it.

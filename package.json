@@ -89,6 +89,7 @@
     "dev": "ray develop",
     "lint": "ray lint",
     "fix-lint": "ray lint --fix",
+    "test": "rm -rf dist/test && tsc --module commonjs --target ES2022 --moduleResolution node --esModuleInterop --strict --skipLibCheck --outDir dist/test test/*.test.ts && node --test dist/test/test/*.test.js; status=$?; rm -rf dist/test && rmdir dist 2>/dev/null || true; exit $status",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

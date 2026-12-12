@@ -2,18 +2,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Action,
   ActionPanel,
-  Clipboard,
   Icon,
+  Keyboard,
   List,
   Toast,
   closeMainWindow,
   getPreferenceValues,
   showToast,
-  Keyboard,
 } from "@raycast/api";
 import * as path from "node:path";
 import { quickEdit } from "./lib/rex";
 import {
+  errorMessage,
+  expandHome,
   keywordsFor,
   readPreview,
   scanVault,
@@ -21,38 +22,45 @@ import {
   type VaultNote,
 } from "./lib/vault";
 
-interface VaultPreferences {
-  vaultPath: string;
-  nvimCommand: string;
-  openIn: "quickTerminal" | "session";
-  sessionLabel: string;
-  extraPath?: string;
-  rexPath?: string;
-  vaultName?: string;
-}
+const TRUNCATION_NOTICE =
+  "\n\n---\n*Preview truncated at 64 KB. Press Enter to edit the full note.*";
 
 export default function Command() {
-  const preferences = getPreferenceValues<VaultPreferences>();
+  const preferences = getPreferenceValues<Preferences.SearchNotes>();
   const vaultPath = preferences.vaultPath;
-  const vaultName = preferences.vaultName?.trim() || path.basename(vaultPath);
+  const vaultName =
+    preferences.vaultName?.trim() ||
+    path.basename(expandHome(vaultPath.trim()));
 
   const [notes, setNotes] = useState<VaultNote[]>([]);
+  const [scanError, setScanError] = useState<string | undefined>(undefined);
   const [isScanning, setIsScanning] = useState(true);
   const [selectedId, setSelectedId] = useState<string | undefined>(undefined);
   const [previews, setPreviews] = useState<Record<string, NotePreview>>({});
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
-  const pending = useRef<string | undefined>(undefined);
+  const previewsRef = useRef<Record<string, NotePreview>>({});
+  const openingRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
+    setIsScanning(true);
+    setScanError(undefined);
+    previewsRef.current = {};
+    setPreviews({});
+
     scanVault(vaultPath)
       .then((found) => {
         if (cancelled) return;
         setNotes(found);
         setSelectedId(found[0]?.relativePath);
       })
-      .catch((error: Error) => {
-        showToast(Toast.Style.Failure, "Cannot read the vault", error.message);
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        const message = errorMessage(error);
+        setNotes([]);
+        setSelectedId(undefined);
+        setScanError(message);
+        showToast(Toast.Style.Failure, "Cannot read the vault", message);
       })
       .finally(() => {
         if (!cancelled) setIsScanning(false);
@@ -62,38 +70,58 @@ export default function Command() {
     };
   }, [vaultPath]);
 
+  const items = useMemo(
+    () => notes.map((note) => ({ note, keywords: keywordsFor(note) })),
+    [notes],
+  );
+
   const selectedNote = useMemo(
     () => notes.find((note) => note.relativePath === selectedId),
     [notes, selectedId],
   );
 
-  // Read the body only for the highlighted note, and drop late answers from
+  // Read the body only for the highlighted note, and ignore late answers from
   // notes the cursor has already left.
   useEffect(() => {
-    if (selectedNote === undefined) return;
-    if (previews[selectedNote.relativePath] !== undefined) return;
-    pending.current = selectedNote.relativePath;
+    if (selectedNote === undefined) {
+      setIsPreviewLoading(false);
+      return;
+    }
+    const key = selectedNote.relativePath;
+    if (previewsRef.current[key] !== undefined) {
+      setIsPreviewLoading(false);
+      return;
+    }
+
+    let cancelled = false;
     setIsPreviewLoading(true);
     readPreview(selectedNote)
       .then((preview) => {
-        if (pending.current !== selectedNote.relativePath) return;
-        setPreviews((current) => ({
-          ...current,
-          [selectedNote.relativePath]: preview,
-        }));
+        if (cancelled) return;
+        previewsRef.current[key] = preview;
+        setPreviews((current) => ({ ...current, [key]: preview }));
       })
-      .catch((error: Error) => {
-        if (pending.current !== selectedNote.relativePath) return;
-        showToast(Toast.Style.Failure, "Cannot read the note", error.message);
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        showToast(
+          Toast.Style.Failure,
+          "Cannot read the note",
+          errorMessage(error),
+        );
       })
       .finally(() => {
-        if (pending.current === selectedNote.relativePath)
-          setIsPreviewLoading(false);
+        if (!cancelled) setIsPreviewLoading(false);
       });
-  }, [selectedNote, previews]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedNote]);
 
   const openInRex = useCallback(
     async (note: VaultNote) => {
+      if (openingRef.current) return;
+      openingRef.current = true;
       // Wait for Rex before closing, so a failure can still show its toast.
       const toast = await showToast(Toast.Style.Animated, "Opening in Rex…");
       try {
@@ -108,10 +136,12 @@ export default function Command() {
         });
         await toast.hide();
         await closeMainWindow();
-      } catch (error) {
+      } catch (error: unknown) {
         toast.style = Toast.Style.Failure;
         toast.title = "Failed to open note in Rex";
-        toast.message = (error as Error).message;
+        toast.message = errorMessage(error);
+      } finally {
+        openingRef.current = false;
       }
     },
     [
@@ -127,24 +157,38 @@ export default function Command() {
   return (
     <List
       isLoading={isScanning}
-      isShowingDetail
+      isShowingDetail={items.length > 0}
       searchBarPlaceholder="Search vault notes..."
       onSelectionChange={(id) => setSelectedId(id ?? undefined)}
     >
-      {notes.map((note) => {
+      {!isScanning && items.length === 0 ? (
+        <List.EmptyView
+          icon={scanError ? Icon.ExclamationMark : Icon.Document}
+          title={
+            scanError ? "Cannot read the vault" : "No Markdown notes found"
+          }
+          description={scanError ?? `No .md files were found in ${vaultPath}.`}
+        />
+      ) : null}
+      {items.map(({ note, keywords }) => {
         const preview = previews[note.relativePath];
         const isSelected = note.relativePath === selectedId;
+        const markdown = preview
+          ? preview.truncated
+            ? `${preview.markdown}${TRUNCATION_NOTICE}`
+            : preview.markdown
+          : "";
         return (
           <List.Item
             key={note.relativePath}
             id={note.relativePath}
             title={note.title}
             subtitle={note.folder}
-            keywords={keywordsFor(note)}
+            keywords={keywords}
             detail={
               <List.Item.Detail
                 isLoading={isSelected && isPreviewLoading}
-                markdown={preview?.markdown ?? ""}
+                markdown={markdown}
                 metadata={
                   preview &&
                   (preview.tags.length > 0 || preview.aliases.length > 0) ? (
@@ -191,10 +235,10 @@ export default function Command() {
                   content={`[[${note.title}]]`}
                   shortcut={{ modifiers: ["cmd", "shift"], key: "l" }}
                 />
-                <Action
+                <Action.CopyToClipboard
                   title="Copy Path"
                   icon={Icon.Link}
-                  onAction={() => Clipboard.copy(note.fullPath)}
+                  content={note.fullPath}
                   shortcut={Keyboard.Shortcut.Common.Copy}
                 />
                 <Action.ShowInFinder

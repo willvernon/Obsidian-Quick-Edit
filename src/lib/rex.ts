@@ -1,7 +1,10 @@
 import { execFile } from "node:child_process";
 import { constants, promises as fs } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import * as path from "node:path";
+import { errorMessage, expandHome } from "./vault";
+
+export { expandHome };
 
 /** Rex's macOS bundle identifier; `open -b` finds the app wherever it lives. */
 const REX_BUNDLE_ID = "com.superlogical.rex";
@@ -12,13 +15,23 @@ const REX_BUNDLED_CLI = path.join(
   "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
 );
 
+/** Rex's macOS preferences plist, read with `plutil -extract` for two small keys. */
+const REX_PLIST = path.join(
+  homedir(),
+  "Library/Preferences",
+  `${REX_BUNDLE_ID}.plist`,
+);
+
 /** The label Rex gives the Quick Terminal's session. */
 const QUICK_TERMINAL_LABEL = "quick-terminal";
 
-const SERVER_WAIT_MS = 5000;
+const COMMAND_TIMEOUT_MS = 10_000;
+const SERVER_WAIT_MS = 5_000;
 const SERVER_POLL_MS = 200;
-// How long a toggle may take to hide the Quick Terminal before we treat it
-// as having stayed up.
+const CLIENT_WAIT_MS = 5_000;
+const CLIENT_POLL_MS = 200;
+// How long a toggle may take to hide an already-visible Quick Terminal before
+// we treat it as having stayed up.
 const HIDE_WAIT_MS = 500;
 const HIDE_POLL_MS = 100;
 
@@ -53,35 +66,55 @@ interface Context {
 // ---------------------------------------------------------------------------
 // Small helpers
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
 function run(
   file: string,
   args: string[],
   env: NodeJS.ProcessEnv,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { env }, (error, stdout, stderr) => {
-      if (error !== null) {
-        reject(new Error(stderr.trim() || stdout.trim() || error.message));
-      } else {
-        resolve(stdout);
-      }
-    });
+    execFile(
+      file,
+      args,
+      { env, timeout: COMMAND_TIMEOUT_MS },
+      (error, stdout, stderr) => {
+        if (error !== null) {
+          if (error.killed && error.signal === "SIGTERM") {
+            reject(
+              new Error(
+                `Timed out running ${path.basename(file)} after ${COMMAND_TIMEOUT_MS / 1000}s`,
+              ),
+            );
+            return;
+          }
+          reject(new Error(stderr.trim() || stdout.trim() || error.message));
+        } else {
+          resolve(stdout);
+        }
+      },
+    );
   });
 }
 
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
-async function runJson<T>(
+async function runJson(
   ctx: Pick<Context, "rex" | "env">,
   args: string[],
-): Promise<T> {
-  return JSON.parse(await run(ctx.rex, args, ctx.env)) as T;
+): Promise<unknown> {
+  return JSON.parse(await run(ctx.rex, args, ctx.env));
 }
 
-export function expandHome(input: string): string {
-  if (input === "~") return homedir();
-  if (input.startsWith("~/")) return path.join(homedir(), input.slice(2));
-  return input;
+function currentUsername(): string {
+  if (process.env.USER) return process.env.USER;
+  try {
+    return userInfo().username;
+  } catch {
+    return "";
+  }
 }
 
 /**
@@ -92,7 +125,7 @@ export function expandHome(input: string): string {
  */
 export function searchPath(extraPath?: string): string[] {
   const home = homedir();
-  const user = process.env.USER ?? "";
+  const user = currentUsername();
   const candidates = [
     ...(extraPath ?? "").split(":").map((dir) => expandHome(dir.trim())),
     "/opt/homebrew/bin",
@@ -102,7 +135,7 @@ export function searchPath(extraPath?: string): string[] {
     path.join(home, ".local/bin"),
     path.join(home, "bin"),
     path.join(home, ".nix-profile/bin"),
-    `/etc/profiles/per-user/${user}/bin`,
+    ...(user ? [`/etc/profiles/per-user/${user}/bin`] : []),
     "/run/current-system/sw/bin",
     "/nix/var/nix/profiles/default/bin",
     path.join(home, ".local/share/mise/shims"),
@@ -134,6 +167,7 @@ export async function resolveExecutable(
   dirs: string[],
 ): Promise<string | undefined> {
   const expanded = expandHome(command.trim());
+  if (!expanded) return undefined;
   if (expanded.includes("/")) {
     const absolute = path.resolve(expanded);
     return (await isExecutable(absolute)) ? absolute : undefined;
@@ -145,7 +179,7 @@ export async function resolveExecutable(
   return undefined;
 }
 
-function isInside(parent: string, child: string): boolean {
+export function isInside(parent: string, child: string): boolean {
   const relative = path.relative(parent, child);
   return (
     relative !== "" &&
@@ -158,28 +192,31 @@ function isInside(parent: string, child: string): boolean {
 // ---------------------------------------------------------------------------
 // Rex app and server
 
-/** Start Rex if needed and wait until its server answers. */
+/**
+ * Start Rex if needed and wait until its server answers.
+ * Returns true if this call launched the Rex app.
+ */
 async function ensureRexServer(
   rex: string,
   env: NodeJS.ProcessEnv,
-): Promise<void> {
+): Promise<boolean> {
   try {
     await run(rex, ["ls"], env);
-    return;
+    return false;
   } catch {
     // Not running yet; start the app below.
   }
   try {
     await run("/usr/bin/open", ["-g", "-b", REX_BUNDLE_ID], env);
   } catch (error) {
-    throw new Error(`Cannot start Rex: ${(error as Error).message}`);
+    throw new Error(`Cannot start Rex: ${errorMessage(error)}`);
   }
   const deadline = Date.now() + SERVER_WAIT_MS;
   while (Date.now() < deadline) {
     await sleep(SERVER_POLL_MS);
     try {
       await run(rex, ["ls"], env);
-      return;
+      return true;
     } catch {
       // Keep waiting.
     }
@@ -195,35 +232,48 @@ async function activateRex(env: NodeJS.ProcessEnv): Promise<void> {
   });
 }
 
-interface ClientList {
-  clients?: {
-    client_id: string;
-    info?: { kind?: string; platform?: string };
-    principal?: { transport?: string };
-  }[];
+function findLocalAppClientId(data: unknown): string | undefined {
+  if (!isRecord(data) || !Array.isArray(data.clients)) return undefined;
+  const apps: { clientId: string; transport?: string }[] = [];
+  for (const item of data.clients) {
+    if (!isRecord(item) || typeof item.client_id !== "string") continue;
+    const info = isRecord(item.info) ? item.info : undefined;
+    if (info?.kind !== "app" || info?.platform !== "macos") continue;
+    const principal = isRecord(item.principal) ? item.principal : undefined;
+    apps.push({
+      clientId: item.client_id,
+      transport:
+        typeof principal?.transport === "string"
+          ? principal.transport
+          : undefined,
+    });
+  }
+  return (
+    apps.find((client) => client.transport === "unix")?.clientId ??
+    apps[0]?.clientId
+  );
 }
 
 /**
  * The Rex app on this Mac, as a client id for `rex -C`. Other devices (an
  * iPhone, another Mac) may be connected too; the local app is the one on
- * the server's Unix socket.
+ * the server's Unix socket. When Rex was just launched, wait briefly for
+ * the GUI client to finish connecting after the server comes up.
  */
-async function localAppClient(ctx: Context): Promise<string> {
-  const { clients = [] } = await runJson<ClientList>(ctx, [
-    "client",
-    "ls",
-    "--json",
-  ]);
-  const apps = clients.filter(
-    (client) =>
-      client.info?.kind === "app" && client.info?.platform === "macos",
-  );
-  const local =
-    apps.find((client) => client.principal?.transport === "unix") ?? apps[0];
-  if (local === undefined) {
-    throw new Error("The Rex app is not connected. Open Rex and try again.");
+async function localAppClient(
+  ctx: Pick<Context, "rex" | "env">,
+  waitMs = 0,
+): Promise<string> {
+  const deadline = Date.now() + waitMs;
+  while (true) {
+    const data = await runJson(ctx, ["client", "ls", "--json"]);
+    const clientId = findLocalAppClientId(data);
+    if (clientId !== undefined) return clientId;
+    if (Date.now() >= deadline) {
+      throw new Error("The Rex app is not connected. Open Rex and try again.");
+    }
+    await sleep(CLIENT_POLL_MS);
   }
-  return local.client_id;
 }
 
 /** Run an app action. Needs Remote Control in Rex's settings. */
@@ -237,7 +287,7 @@ async function appAction(
     await run(ctx.rex, ["-C", client, "do", action, ...args], ctx.env);
   } catch (error) {
     throw new Error(
-      `Rex refused ${action} (${(error as Error).message}). Turn on Remote Control in Rex → Settings → Privacy.`,
+      `Rex refused ${action} (${errorMessage(error)}). Turn on Remote Control in Rex → Settings → Privacy.`,
     );
   }
 }
@@ -268,20 +318,15 @@ function paneOptions(ctx: Context): string[] {
 // ---------------------------------------------------------------------------
 // Quick Terminal target
 
-interface QuickTerminalTarget {
+export interface QuickTerminalTarget {
   sessionId?: string;
   windowId?: string;
 }
 
-/** Decode one JSON-in-data value from an exported preferences plist. */
-function plistJson(plist: string, key: string): unknown {
-  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const match = new RegExp(
-    `<key>${escaped}</key>\\s*<data>([\\s\\S]*?)</data>`,
-  ).exec(plist);
-  if (match === null) return undefined;
+function decodeBase64Json(base64: string | undefined): unknown {
+  if (!base64) return undefined;
   try {
-    const text = Buffer.from(match[1].replace(/\s+/g, ""), "base64").toString(
+    const text = Buffer.from(base64.replace(/\s+/g, ""), "base64").toString(
       "utf8",
     );
     return JSON.parse(text);
@@ -290,31 +335,65 @@ function plistJson(plist: string, key: string): unknown {
   }
 }
 
+/** Parse base64 JSON payloads extracted from Rex's QuickTerminal plist keys. */
+export function parseQuickTerminalTarget(
+  sessionBase64?: string,
+  tabBase64?: string,
+): QuickTerminalTarget {
+  const session = decodeBase64Json(sessionBase64);
+  const tab = decodeBase64Json(tabBase64);
+
+  let sessionId: string | undefined;
+  if (isRecord(session) && typeof session.sessionID === "string") {
+    sessionId = session.sessionID;
+  } else if (
+    isRecord(tab) &&
+    isRecord(tab.sessionID) &&
+    typeof tab.sessionID.sessionID === "string"
+  ) {
+    sessionId = tab.sessionID.sessionID;
+  }
+
+  const windowId =
+    isRecord(tab) && typeof tab.windowID === "string"
+      ? tab.windowID
+      : undefined;
+
+  return { sessionId, windowId };
+}
+
+async function extractPlistKey(
+  keyPath: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string | undefined> {
+  try {
+    return (
+      await run(
+        "/usr/bin/plutil",
+        ["-extract", keyPath, "raw", "-o", "-", REX_PLIST],
+        env,
+      )
+    ).trim();
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The Rex app remembers which session and tab its Quick Terminal shows in
- * its preferences; the CLI has no command for it. The tab matters: the panel
- * always shows its remembered tab, so a pane added to any other tab of the
- * session would never appear. Any failure returns an empty target, and the
- * caller falls back to the session labelled "quick-terminal".
+ * its preferences; the CLI has no command for it. Extract just those two keys
+ * with `plutil` (~200 bytes each instead of exporting the whole plist).
+ * Any failure returns an empty target, and the caller falls back to the
+ * session labelled "quick-terminal".
  */
 async function readQuickTerminalTarget(
   env: NodeJS.ProcessEnv,
 ): Promise<QuickTerminalTarget> {
-  let plist: string;
-  try {
-    plist = await run("/usr/bin/defaults", ["export", REX_BUNDLE_ID, "-"], env);
-  } catch {
-    return {};
-  }
-  const session = plistJson(plist, "QuickTerminal.session.v1") as
-    { sessionID?: unknown } | undefined;
-  const tab = plistJson(plist, "QuickTerminal.tab.v1") as
-    { windowID?: unknown } | undefined;
-  return {
-    sessionId:
-      typeof session?.sessionID === "string" ? session.sessionID : undefined,
-    windowId: typeof tab?.windowID === "string" ? tab.windowID : undefined,
-  };
+  const [sessionRaw, tabRaw] = await Promise.all([
+    extractPlistKey("QuickTerminal\\.session\\.v1", env),
+    extractPlistKey("QuickTerminal\\.tab\\.v1", env),
+  ]);
+  return parseQuickTerminalTarget(sessionRaw, tabRaw);
 }
 
 // The Quick Terminal is a panel above normal windows, so it is on screen
@@ -322,9 +401,9 @@ async function readQuickTerminalTarget(
 // layers needs no Screen Recording or Accessibility permission.
 const QUICK_TERMINAL_VISIBLE_JXA = `
 ObjC.import("CoreGraphics");
-const windows = ObjC.deepUnwrap(ObjC.castRefToObject(
-  $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0)));
-String(windows.some((w) => w.kCGWindowOwnerName === "Rex" && w.kCGWindowLayer > 0));
+const raw = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0);
+const windows = raw ? ObjC.deepUnwrap(ObjC.castRefToObject(raw)) : [];
+String(Array.isArray(windows) && windows.some((w) => w.kCGWindowOwnerName === "Rex" && w.kCGWindowLayer > 0));
 `;
 
 /** Whether the Quick Terminal is on screen, or undefined if unknown. */
@@ -350,13 +429,17 @@ async function isQuickTerminalVisible(
  * not activate Rex here: that raises the main window and hides the panel.)
  *
  * Rex's only Quick Terminal action is a toggle, which hides the panel when
- * it already has focus and otherwise shows and focuses it. Launching from
- * Raycast takes focus away from the panel, so one toggle normally shows it;
- * if it hid the panel instead, toggle again to bring it back focused.
+ * it already has focus and otherwise shows and focuses it. Check visibility
+ * first so the common case (already hidden) returns immediately after one
+ * toggle instead of polling; only poll to detect an accidental hide when
+ * the panel was already visible.
  */
 async function showQuickTerminal(ctx: Context, client: string): Promise<void> {
+  const wasVisible = await isQuickTerminalVisible(ctx.env);
   const toggle = () => appAction(ctx, client, "client.quick_terminal.toggle");
   await toggle();
+  if (wasVisible !== true) return;
+
   const deadline = Date.now() + HIDE_WAIT_MS;
   while (Date.now() < deadline) {
     await sleep(HIDE_POLL_MS);
@@ -369,21 +452,28 @@ async function showQuickTerminal(ctx: Context, client: string): Promise<void> {
   }
 }
 
+function firstBlockId(data: unknown): string | undefined {
+  if (!isRecord(data) || !Array.isArray(data.block_ids)) return undefined;
+  return typeof data.block_ids[0] === "string" ? data.block_ids[0] : undefined;
+}
+
 /**
  * Open the note as a zoomed pane in the Quick Terminal:
  *
  *   rex split -s <quick terminal> -w <its tab> ... -- nvim <note>
  *   rex zoom  -s <quick terminal> -b <new pane> --on
  *
- * then show the panel. The zoomed pane fills the panel, but it is an ordinary
- * pane: moving focus to another pane unzooms it, and quitting Neovim closes
- * it and restores the layout. Rex's main window is left alone.
+ * then show the panel. If zooming or showing fails, close the pane we just
+ * created so failed attempts leave no orphaned Neovim panes behind.
  */
-async function openInQuickTerminal(ctx: Context): Promise<void> {
+async function openInQuickTerminal(
+  ctx: Context,
+  client: string,
+): Promise<void> {
   const target = await readQuickTerminalTarget(ctx.env);
-  const session = target.sessionId ?? QUICK_TERMINAL_LABEL;
-  const split = (window?: string) =>
-    runJson<{ block_ids?: string[] }>(ctx, [
+  const preferredSession = target.sessionId ?? QUICK_TERMINAL_LABEL;
+  const split = (session: string, window?: string) =>
+    runJson(ctx, [
       "split",
       "-s",
       session,
@@ -392,65 +482,155 @@ async function openInQuickTerminal(ctx: Context): Promise<void> {
       ...noteCommand(ctx),
     ]);
 
-  let created;
-  try {
-    created = await split(target.windowId);
-  } catch (error) {
-    if (target.windowId === undefined) {
-      throw new Error(
-        `No Quick Terminal session found. Open the Quick Terminal in Rex once, then try again. (${(error as Error).message})`,
-      );
-    }
-    // The remembered tab may be gone; use the session's active tab.
-    created = await split();
+  // Try remembered session + tab, then remembered session's active tab, then
+  // the fallback "quick-terminal" label in case the stored session id is stale.
+  const attempts: { session: string; window?: string }[] = [];
+  if (target.windowId !== undefined) {
+    attempts.push({ session: preferredSession, window: target.windowId });
   }
-  const block = created.block_ids?.[0];
+  attempts.push({ session: preferredSession });
+  if (preferredSession !== QUICK_TERMINAL_LABEL) {
+    attempts.push({ session: QUICK_TERMINAL_LABEL });
+  }
+
+  let created: unknown;
+  let usedSession = preferredSession;
+  let lastError: unknown;
+  for (const attempt of attempts) {
+    try {
+      created = await split(attempt.session, attempt.window);
+      usedSession = attempt.session;
+      lastError = undefined;
+      break;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (lastError !== undefined) {
+    throw new Error(
+      `Cannot open Quick Terminal pane. Open the Quick Terminal in Rex once, then try again. (${errorMessage(lastError)})`,
+    );
+  }
+
+  const block = firstBlockId(created);
   if (block === undefined) throw new Error("rex split returned no pane");
 
-  await run(ctx.rex, ["zoom", "-s", session, "-b", block, "--on"], ctx.env);
-  await showQuickTerminal(ctx, await localAppClient(ctx));
+  try {
+    await run(
+      ctx.rex,
+      ["zoom", "-s", usedSession, "-b", block, "--on"],
+      ctx.env,
+    );
+    await showQuickTerminal(ctx, client);
+  } catch (error) {
+    await run(
+      ctx.rex,
+      ["block", "close", "-s", usedSession, block],
+      ctx.env,
+    ).catch(() => {});
+    throw error;
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Session target
 
+function findSessionByLabel(data: unknown, label: string): string | undefined {
+  if (!isRecord(data) || !Array.isArray(data.sessions)) return undefined;
+  for (const item of data.sessions) {
+    if (
+      isRecord(item) &&
+      item.label === label &&
+      typeof item.session_id === "string"
+    ) {
+      return item.session_id;
+    }
+  }
+  return undefined;
+}
+
 /**
- * Open the note in a new tab of a dedicated session in the main window:
+ * Open the note in a tab of a dedicated session in the main window:
  *
- *   rex new <label>                       (first time only)
- *   rex run -s <session> ... -- nvim <note>
+ *   rex new <label> --window <note> ... -- nvim <note>   (first time only)
+ *   rex run -s <session> ... -- nvim <note>              (subsequent notes)
  *   rex -C <app> do session.select session_id=... window_id=...
  *
- * Quitting Neovim closes the tab.
+ * Creating the session directly with the note avoids leaving an idle shell
+ * tab behind. If selecting the tab fails, roll back what we just created.
  */
-async function openInSession(ctx: Context, label: string): Promise<void> {
-  const { sessions = [] } = await runJson<{
-    sessions?: { session_id: string; label?: string }[];
-  }>(ctx, ["ls", "--json"]);
-  let session = sessions.find((s) => s.label === label)?.session_id;
-  if (session === undefined) {
-    const created = await runJson<{ session_id?: string }>(ctx, [
+async function openInSession(
+  ctx: Context,
+  client: string,
+  label: string,
+): Promise<void> {
+  const existing = findSessionByLabel(
+    await runJson(ctx, ["ls", "--json"]),
+    label,
+  );
+
+  let sessionId: string;
+  let windowId: string | undefined;
+  let createdSession = false;
+
+  if (existing === undefined) {
+    const created = await runJson(ctx, [
       "new",
       label,
+      "--window",
+      ctx.label,
+      "--env",
+      "QUICK_NOTE=1",
       "-c",
       ctx.vault,
       "--json",
+      ...noteCommand(ctx),
     ]);
-    session = created.session_id;
-    if (session === undefined) throw new Error("rex new returned no session");
+    if (!isRecord(created) || typeof created.session_id !== "string") {
+      throw new Error("rex new returned no session");
+    }
+    sessionId = created.session_id;
+    createdSession = true;
+    const firstWindow =
+      Array.isArray(created.initial_windows) &&
+      isRecord(created.initial_windows[0])
+        ? created.initial_windows[0]
+        : undefined;
+    windowId =
+      typeof firstWindow?.window_id === "string"
+        ? firstWindow.window_id
+        : undefined;
+  } else {
+    sessionId = existing;
+    const tab = await runJson(ctx, [
+      "run",
+      "-s",
+      sessionId,
+      ...paneOptions(ctx),
+      ...noteCommand(ctx),
+    ]);
+    windowId =
+      isRecord(tab) && typeof tab.window_id === "string"
+        ? tab.window_id
+        : undefined;
   }
 
-  const tab = await runJson<{ window_id?: string }>(ctx, [
-    "run",
-    "-s",
-    session,
-    ...paneOptions(ctx),
-    ...noteCommand(ctx),
-  ]);
-
-  const select = ["session_id=" + session];
-  if (tab.window_id) select.push("window_id=" + tab.window_id);
-  await appAction(ctx, await localAppClient(ctx), "session.select", select);
+  try {
+    const select = [`session_id=${sessionId}`];
+    if (windowId) select.push(`window_id=${windowId}`);
+    await appAction(ctx, client, "session.select", select);
+  } catch (error) {
+    if (createdSession) {
+      await run(ctx.rex, ["kill", sessionId], ctx.env).catch(() => {});
+    } else if (windowId) {
+      await run(
+        ctx.rex,
+        ["window", "close", "-s", sessionId, windowId],
+        ctx.env,
+      ).catch(() => {});
+    }
+    throw error;
+  }
   await activateRex(ctx.env);
 }
 
@@ -493,7 +673,13 @@ export async function quickEdit(options: QuickEditOptions): Promise<void> {
     );
   }
 
-  await ensureRexServer(rex, env);
+  const startedApp = await ensureRexServer(rex, env);
+  // Check the local Rex app client before creating any pane or session so we
+  // never leave an orphaned Neovim behind when the app is not connected.
+  const client = await localAppClient(
+    { rex, env },
+    startedApp ? CLIENT_WAIT_MS : 0,
+  );
 
   const ctx: Context = {
     rex,
@@ -504,8 +690,8 @@ export async function quickEdit(options: QuickEditOptions): Promise<void> {
     label: path.basename(file).replace(/\.md$/i, ""),
   };
   if (options.target === "session") {
-    await openInSession(ctx, options.session.trim() || "notes");
+    await openInSession(ctx, client, options.session.trim() || "notes");
   } else {
-    await openInQuickTerminal(ctx);
+    await openInQuickTerminal(ctx, client);
   }
 }
